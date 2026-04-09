@@ -21,6 +21,38 @@ struct BenchResult {
     checksum: usize,
 }
 
+fn scenarios() -> Vec<Scenario> {
+    let pair_counts = [1usize, 2, 4, 8, 16];
+    let capacities = [64usize, 256, 1024];
+    let mut scenarios = Vec::new();
+
+    for pair_count in pair_counts {
+        for capacity in capacities {
+            scenarios.push(Scenario {
+                name: "balanced",
+                producers: pair_count,
+                consumers: pair_count,
+                capacity,
+            });
+        }
+    }
+
+    scenarios.push(Scenario {
+        name: "prod-heavy",
+        producers: 8,
+        consumers: 2,
+        capacity: 256,
+    });
+    scenarios.push(Scenario {
+        name: "cons-heavy",
+        producers: 2,
+        consumers: 8,
+        capacity: 256,
+    });
+
+    scenarios
+}
+
 fn run_scenario<Q>(scenario: &Scenario) -> BenchResult
 where
     Q: BoundedQueue<Option<usize>> + 'static,
@@ -112,38 +144,7 @@ fn print_result(scenario: &Scenario, result: &BenchResult) {
 }
 
 fn main() {
-    let scenarios = [
-        Scenario {
-            name: "balanced-64",
-            producers: 4,
-            consumers: 4,
-            capacity: 64,
-        },
-        Scenario {
-            name: "balanced-256",
-            producers: 4,
-            consumers: 4,
-            capacity: 256,
-        },
-        Scenario {
-            name: "balanced-1024",
-            producers: 4,
-            consumers: 4,
-            capacity: 1024,
-        },
-        Scenario {
-            name: "prod-heavy",
-            producers: 8,
-            consumers: 2,
-            capacity: 256,
-        },
-        Scenario {
-            name: "cons-heavy",
-            producers: 2,
-            consumers: 8,
-            capacity: 256,
-        },
-    ];
+    let scenarios = scenarios();
 
     println!("SafeQueue throughput benchmark");
     println!("items per producer: {ITEMS_PER_PRODUCER}");
