@@ -173,7 +173,8 @@ pub struct HybridQueue<T: Send> {
     consumer_waiters: AtomicUsize,
     not_full_epoch: AtomicUsize,
     not_empty_epoch: AtomicUsize,
-    wait_mutex: Mutex<()>,
+    producer_wait_mutex: Mutex<()>,
+    consumer_wait_mutex: Mutex<()>,
     not_full: Condvar,
     not_empty: Condvar,
 }
@@ -294,7 +295,6 @@ impl<T: Send> HybridQueue<T> {
             return;
         }
 
-        let _guard = self.wait_mutex.lock().unwrap();
         self.not_full_epoch.fetch_add(1, Ordering::Release);
         self.not_full.notify_one();
     }
@@ -304,7 +304,6 @@ impl<T: Send> HybridQueue<T> {
             return;
         }
 
-        let _guard = self.wait_mutex.lock().unwrap();
         self.not_empty_epoch.fetch_add(1, Ordering::Release);
         self.not_empty.notify_one();
     }
@@ -348,7 +347,8 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
             consumer_waiters: AtomicUsize::new(0),
             not_full_epoch: AtomicUsize::new(0),
             not_empty_epoch: AtomicUsize::new(0),
-            wait_mutex: Mutex::new(()),
+            producer_wait_mutex: Mutex::new(()),
+            consumer_wait_mutex: Mutex::new(()),
             not_full: Condvar::new(),
             not_empty: Condvar::new(),
         }
@@ -368,13 +368,10 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
         }
 
         self.producer_waiters.fetch_add(1, Ordering::AcqRel);
-        let mut waiter = self.wait_mutex.lock().unwrap();
-
         loop {
             match self.try_push_core(pending) {
                 Ok(()) => {
                     self.producer_waiters.fetch_sub(1, Ordering::AcqRel);
-                    drop(waiter);
                     self.signal_not_empty();
                     return;
                 }
@@ -382,10 +379,16 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
             }
 
             let epoch = self.not_full_epoch.load(Ordering::Acquire);
+            let mut waiter = self.producer_wait_mutex.lock().unwrap();
+            if self.not_full_epoch.load(Ordering::Acquire) != epoch {
+                drop(waiter);
+                continue;
+            }
             waiter = self
                 .not_full
                 .wait_while(waiter, |_| self.not_full_epoch.load(Ordering::Acquire) == epoch)
                 .unwrap();
+            drop(waiter);
         }
     }
 
@@ -399,21 +402,24 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
         }
 
         self.consumer_waiters.fetch_add(1, Ordering::AcqRel);
-        let mut waiter = self.wait_mutex.lock().unwrap();
-
         loop {
             if let Some(item) = self.try_pop_core() {
                 self.consumer_waiters.fetch_sub(1, Ordering::AcqRel);
-                drop(waiter);
                 self.signal_not_full();
                 return item;
             }
 
             let epoch = self.not_empty_epoch.load(Ordering::Acquire);
+            let mut waiter = self.consumer_wait_mutex.lock().unwrap();
+            if self.not_empty_epoch.load(Ordering::Acquire) != epoch {
+                drop(waiter);
+                continue;
+            }
             waiter = self
                 .not_empty
                 .wait_while(waiter, |_| self.not_empty_epoch.load(Ordering::Acquire) == epoch)
                 .unwrap();
+            drop(waiter);
         }
     }
 
