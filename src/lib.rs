@@ -158,6 +158,8 @@ unsafe impl<T: Send> Sync for Slot<T> {}
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
+const SPIN_LIMIT: usize = 64;
+
 pub struct HybridQueue<T: Send> {
     buffer: Box<[Slot<T>]>,
     logical_capacity: usize,
@@ -167,6 +169,10 @@ pub struct HybridQueue<T: Send> {
     logical_len: AtomicUsize,
     enqueue_pos: CachePadded<AtomicUsize>,
     dequeue_pos: CachePadded<AtomicUsize>,
+    producer_waiters: AtomicUsize,
+    consumer_waiters: AtomicUsize,
+    not_full_epoch: AtomicUsize,
+    not_empty_epoch: AtomicUsize,
     wait_mutex: Mutex<()>,
     not_full: Condvar,
     not_empty: Condvar,
@@ -176,85 +182,9 @@ impl<T: Send> HybridQueue<T> {
     fn index(&self, position: usize) -> usize {
         position & self.mask
     }
-}
 
-impl<T: Send> Drop for HybridQueue<T> {
-    fn drop(&mut self) {
-        let mut position = self.dequeue_pos.0.load(Ordering::Relaxed);
-        let end = self.enqueue_pos.0.load(Ordering::Relaxed);
-
-        while position != end {
-            let index = self.index(position);
-            unsafe {
-                (*self.buffer[index].value.get()).assume_init_drop();
-            }
-            position += 1;
-        }
-    }
-}
-
-impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
-    fn new(capacity: usize) -> Self {
-        assert!(capacity > 0, "capacity must be greater than zero");
-        let ring_capacity = capacity.next_power_of_two().max(2);
-
-        let buffer = (0..ring_capacity)
-            .map(Slot::new)
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-
-        Self {
-            buffer,
-            logical_capacity: capacity,
-            ring_capacity,
-            mask: ring_capacity - 1,
-            uses_length_gate: ring_capacity != capacity,
-            logical_len: AtomicUsize::new(0),
-            enqueue_pos: CachePadded(AtomicUsize::new(0)),
-            dequeue_pos: CachePadded(AtomicUsize::new(0)),
-            wait_mutex: Mutex::new(()),
-            not_full: Condvar::new(),
-            not_empty: Condvar::new(),
-        }
-    }
-
-    fn push(&self, item: T) {
-        let mut pending = item;
-
-        loop {
-            match <Self as BoundedQueue<T>>::try_push(self, pending) {
-                Ok(()) => return,
-                Err(item) => pending = item,
-            }
-
-            let mut waiter = self.wait_mutex.lock().unwrap();
-            loop {
-                match <Self as BoundedQueue<T>>::try_push(self, pending) {
-                    Ok(()) => return,
-                    Err(item) => pending = item,
-                }
-                waiter = self.not_full.wait(waiter).unwrap();
-            }
-        }
-    }
-
-    fn pop(&self) -> T {
-        loop {
-            if let Some(item) = <Self as BoundedQueue<T>>::try_pop(self) {
-                return item;
-            }
-
-            let mut waiter = self.wait_mutex.lock().unwrap();
-            loop {
-                if let Some(item) = <Self as BoundedQueue<T>>::try_pop(self) {
-                    return item;
-                }
-                waiter = self.not_empty.wait(waiter).unwrap();
-            }
-        }
-    }
-
-    fn try_push(&self, item: T) -> Result<(), T> {
+    /// Push into the Vyukov ring without condvar notification.
+    fn try_push_core(&self, item: T) -> Result<(), T> {
         let mut pending = Some(item);
 
         if self.uses_length_gate {
@@ -301,7 +231,6 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
                             .write(pending.take().expect("push should own an item"));
                     }
                     slot.sequence.store(position + 1, Ordering::Release);
-                    self.not_empty.notify_one();
                     return Ok(());
                 }
             } else if difference < 0 {
@@ -320,7 +249,8 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
         }
     }
 
-    fn try_pop(&self) -> Option<T> {
+    /// Pop from the Vyukov ring without condvar notification.
+    fn try_pop_core(&self) -> Option<T> {
         if self.uses_length_gate && self.logical_len.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -349,7 +279,6 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
                     if self.uses_length_gate {
                         self.logical_len.fetch_sub(1, Ordering::Release);
                     }
-                    self.not_full.notify_one();
                     return Some(item);
                 }
             } else if difference < 0 {
@@ -358,6 +287,150 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
                 spin_loop();
             }
         }
+    }
+
+    fn signal_not_full(&self) {
+        if self.producer_waiters.load(Ordering::Acquire) == 0 {
+            return;
+        }
+
+        let _guard = self.wait_mutex.lock().unwrap();
+        self.not_full_epoch.fetch_add(1, Ordering::Release);
+        self.not_full.notify_one();
+    }
+
+    fn signal_not_empty(&self) {
+        if self.consumer_waiters.load(Ordering::Acquire) == 0 {
+            return;
+        }
+
+        let _guard = self.wait_mutex.lock().unwrap();
+        self.not_empty_epoch.fetch_add(1, Ordering::Release);
+        self.not_empty.notify_one();
+    }
+}
+
+impl<T: Send> Drop for HybridQueue<T> {
+    fn drop(&mut self) {
+        let mut position = self.dequeue_pos.0.load(Ordering::Relaxed);
+        let end = self.enqueue_pos.0.load(Ordering::Relaxed);
+
+        while position != end {
+            let index = self.index(position);
+            unsafe {
+                (*self.buffer[index].value.get()).assume_init_drop();
+            }
+            position += 1;
+        }
+    }
+}
+
+impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
+    fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "capacity must be greater than zero");
+        let ring_capacity = capacity.next_power_of_two().max(2);
+
+        let buffer = (0..ring_capacity)
+            .map(Slot::new)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
+        Self {
+            buffer,
+            logical_capacity: capacity,
+            ring_capacity,
+            mask: ring_capacity - 1,
+            uses_length_gate: ring_capacity != capacity,
+            logical_len: AtomicUsize::new(0),
+            enqueue_pos: CachePadded(AtomicUsize::new(0)),
+            dequeue_pos: CachePadded(AtomicUsize::new(0)),
+            producer_waiters: AtomicUsize::new(0),
+            consumer_waiters: AtomicUsize::new(0),
+            not_full_epoch: AtomicUsize::new(0),
+            not_empty_epoch: AtomicUsize::new(0),
+            wait_mutex: Mutex::new(()),
+            not_full: Condvar::new(),
+            not_empty: Condvar::new(),
+        }
+    }
+
+    fn push(&self, item: T) {
+        let mut pending = item;
+        for _ in 0..SPIN_LIMIT {
+            match self.try_push_core(pending) {
+                Ok(()) => {
+                    self.signal_not_empty();
+                    return;
+                }
+                Err(returned) => pending = returned,
+            }
+            spin_loop();
+        }
+
+        self.producer_waiters.fetch_add(1, Ordering::AcqRel);
+        let mut waiter = self.wait_mutex.lock().unwrap();
+
+        loop {
+            match self.try_push_core(pending) {
+                Ok(()) => {
+                    self.producer_waiters.fetch_sub(1, Ordering::AcqRel);
+                    drop(waiter);
+                    self.signal_not_empty();
+                    return;
+                }
+                Err(returned) => pending = returned,
+            }
+
+            let epoch = self.not_full_epoch.load(Ordering::Acquire);
+            waiter = self
+                .not_full
+                .wait_while(waiter, |_| self.not_full_epoch.load(Ordering::Acquire) == epoch)
+                .unwrap();
+        }
+    }
+
+    fn pop(&self) -> T {
+        for _ in 0..SPIN_LIMIT {
+            if let Some(item) = self.try_pop_core() {
+                self.signal_not_full();
+                return item;
+            }
+            spin_loop();
+        }
+
+        self.consumer_waiters.fetch_add(1, Ordering::AcqRel);
+        let mut waiter = self.wait_mutex.lock().unwrap();
+
+        loop {
+            if let Some(item) = self.try_pop_core() {
+                self.consumer_waiters.fetch_sub(1, Ordering::AcqRel);
+                drop(waiter);
+                self.signal_not_full();
+                return item;
+            }
+
+            let epoch = self.not_empty_epoch.load(Ordering::Acquire);
+            waiter = self
+                .not_empty
+                .wait_while(waiter, |_| self.not_empty_epoch.load(Ordering::Acquire) == epoch)
+                .unwrap();
+        }
+    }
+
+    fn try_push(&self, item: T) -> Result<(), T> {
+        let result = self.try_push_core(item);
+        if result.is_ok() {
+            self.signal_not_empty();
+        }
+        result
+    }
+
+    fn try_pop(&self) -> Option<T> {
+        let result = self.try_pop_core();
+        if result.is_some() {
+            self.signal_not_full();
+        }
+        result
     }
 }
 

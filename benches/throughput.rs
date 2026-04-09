@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use kyan_mpmc_queue::{BoundedQueue, HybridQueue, SafeQueue};
 
 const SENTINEL: Option<usize> = None;
-const ITEMS_PER_PRODUCER: usize = 20_000;
+const ITEMS_PER_PRODUCER: usize = 200_000;
+const WARMUP_REPS: usize = 1;
+const MEASURED_REPS: usize = 3;
 
 struct Scenario {
     name: &'static str,
@@ -99,8 +101,8 @@ where
         }));
     }
 
-    let start = Instant::now();
     barrier.wait();
+    let start = Instant::now();
 
     for handle in producer_handles {
         handle.join().unwrap();
@@ -118,11 +120,34 @@ where
         checksum ^= local_checksum;
     }
 
+    let elapsed = start.elapsed();
+
     BenchResult {
-        elapsed: start.elapsed(),
+        elapsed,
         item_count: consumed_items,
         checksum,
     }
+}
+
+/// Run a scenario multiple times, discard warmup, return median measured result.
+fn run_scenario_median<Q>(scenario: &Scenario) -> BenchResult
+where
+    Q: BoundedQueue<Option<usize>> + 'static,
+{
+    // Warmup: discard these results
+    for _ in 0..WARMUP_REPS {
+        let r = run_scenario::<Q>(scenario);
+        black_box(r.checksum);
+    }
+
+    // Measured reps
+    let mut results: Vec<BenchResult> = (0..MEASURED_REPS)
+        .map(|_| run_scenario::<Q>(scenario))
+        .collect();
+
+    // Sort by elapsed time, pick median
+    results.sort_by_key(|r| r.elapsed);
+    results.swap_remove(MEASURED_REPS / 2)
 }
 
 fn print_result(scenario: &Scenario, result: &BenchResult) {
@@ -131,7 +156,7 @@ fn print_result(scenario: &Scenario, result: &BenchResult) {
     let throughput = total_ops as f64 / seconds;
 
     println!(
-        "{:<18} {:>2}P/{:>2}C cap {:>4} | {:>8.2} ms | {:>10.2} ops/s | items {:>7} | checksum {}",
+        "{:<12} {:>2}P/{:>2}C cap {:>4} | {:>10.2} ms | {:>12.2} ops/s | items {:>8} | ck {}",
         scenario.name,
         scenario.producers,
         scenario.consumers,
@@ -147,10 +172,13 @@ fn run_suite<Q>(label: &str, scenarios: &[Scenario])
 where
     Q: BoundedQueue<Option<usize>> + 'static,
 {
-    println!("{label} throughput benchmark");
-    println!("items per producer: {ITEMS_PER_PRODUCER}");
+    println!("── {label} ──");
+    println!(
+        "  items/producer: {}  |  warmup: {}  |  reps: {} (median)",
+        ITEMS_PER_PRODUCER, WARMUP_REPS, MEASURED_REPS
+    );
     for scenario in scenarios {
-        let result = run_scenario::<Q>(scenario);
+        let result = run_scenario_median::<Q>(scenario);
         print_result(scenario, &result);
     }
     println!();
