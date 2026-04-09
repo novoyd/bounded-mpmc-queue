@@ -160,6 +160,14 @@ struct CachePadded<T>(T);
 
 const SPIN_LIMIT: usize = 64;
 
+#[inline(always)]
+fn spin_backoff(spins: &mut usize) {
+    for _ in 0..*spins {
+        spin_loop();
+    }
+    *spins = (*spins * 2).min(SPIN_LIMIT);
+}
+
 pub struct HybridQueue<T: Send> {
     buffer: Box<[Slot<T>]>,
     logical_capacity: usize,
@@ -180,13 +188,16 @@ pub struct HybridQueue<T: Send> {
 }
 
 impl<T: Send> HybridQueue<T> {
+    #[inline(always)]
     fn index(&self, position: usize) -> usize {
         position & self.mask
     }
 
     /// Push into the Vyukov ring without condvar notification.
+    #[inline]
     fn try_push_core(&self, item: T) -> Result<(), T> {
         let mut pending = Some(item);
+        let mut spins = 1usize;
 
         if self.uses_length_gate {
             loop {
@@ -234,9 +245,10 @@ impl<T: Send> HybridQueue<T> {
                     slot.sequence.store(position + 1, Ordering::Release);
                     return Ok(());
                 }
+                spin_backoff(&mut spins);
             } else if difference < 0 {
                 if self.uses_length_gate {
-                    spin_loop();
+                    spin_backoff(&mut spins);
                 } else {
                     return Err(
                         pending
@@ -245,13 +257,16 @@ impl<T: Send> HybridQueue<T> {
                     );
                 }
             } else {
-                spin_loop();
+                spin_backoff(&mut spins);
             }
         }
     }
 
     /// Pop from the Vyukov ring without condvar notification.
+    #[inline]
     fn try_pop_core(&self) -> Option<T> {
+        let mut spins = 1usize;
+
         if self.uses_length_gate && self.logical_len.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -282,14 +297,16 @@ impl<T: Send> HybridQueue<T> {
                     }
                     return Some(item);
                 }
+                spin_backoff(&mut spins);
             } else if difference < 0 {
                 return None;
             } else {
-                spin_loop();
+                spin_backoff(&mut spins);
             }
         }
     }
 
+    #[inline(always)]
     fn signal_not_full(&self) {
         if self.producer_waiters.load(Ordering::Acquire) == 0 {
             return;
@@ -299,6 +316,7 @@ impl<T: Send> HybridQueue<T> {
         self.not_full.notify_one();
     }
 
+    #[inline(always)]
     fn signal_not_empty(&self) {
         if self.consumer_waiters.load(Ordering::Acquire) == 0 {
             return;
@@ -354,6 +372,7 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
         }
     }
 
+    #[inline]
     fn push(&self, item: T) {
         let mut pending = item;
         for _ in 0..SPIN_LIMIT {
@@ -392,6 +411,7 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
         }
     }
 
+    #[inline]
     fn pop(&self) -> T {
         for _ in 0..SPIN_LIMIT {
             if let Some(item) = self.try_pop_core() {
@@ -423,6 +443,7 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
         }
     }
 
+    #[inline]
     fn try_push(&self, item: T) -> Result<(), T> {
         let result = self.try_push_core(item);
         if result.is_ok() {
@@ -431,6 +452,7 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
         result
     }
 
+    #[inline]
     fn try_pop(&self) -> Option<T> {
         let result = self.try_pop_core();
         if result.is_some() {
