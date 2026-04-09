@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
 
 pub trait BoundedQueue<T: Send>: Send + Sync {
@@ -20,8 +19,46 @@ pub trait BoundedQueue<T: Send>: Send + Sync {
 }
 
 struct Inner<T> {
-    buffer: VecDeque<T>,
+    buffer: Vec<Option<T>>,
+    head: usize,
+    tail: usize,
+    len: usize,
     capacity: usize,
+}
+
+impl<T> Inner<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buffer: (0..capacity).map(|_| None).collect(),
+            head: 0,
+            tail: 0,
+            len: 0,
+            capacity,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.len == self.capacity
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, item: T) {
+        self.buffer[self.tail] = Some(item);
+        self.tail = (self.tail + 1) % self.capacity;
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> T {
+        let item = self.buffer[self.head]
+            .take()
+            .expect("queue slot should contain an item");
+        self.head = (self.head + 1) % self.capacity;
+        self.len -= 1;
+        item
+    }
 }
 
 pub struct SafeQueue<T: Send> {
@@ -35,10 +72,7 @@ impl<T: Send> BoundedQueue<T> for SafeQueue<T> {
         assert!(capacity > 0, "capacity must be greater than zero");
 
         Self {
-            inner: Mutex::new(Inner {
-                buffer: VecDeque::with_capacity(capacity),
-                capacity,
-            }),
+            inner: Mutex::new(Inner::new(capacity)),
             not_full: Condvar::new(),
             not_empty: Condvar::new(),
         }
@@ -47,11 +81,11 @@ impl<T: Send> BoundedQueue<T> for SafeQueue<T> {
     fn push(&self, item: T) {
         let mut guard = self.inner.lock().unwrap();
 
-        while guard.buffer.len() == guard.capacity {
+        while guard.is_full() {
             guard = self.not_full.wait(guard).unwrap();
         }
 
-        guard.buffer.push_back(item);
+        guard.push(item);
         drop(guard);
         self.not_empty.notify_one();
     }
@@ -59,14 +93,11 @@ impl<T: Send> BoundedQueue<T> for SafeQueue<T> {
     fn pop(&self) -> T {
         let mut guard = self.inner.lock().unwrap();
 
-        while guard.buffer.is_empty() {
+        while guard.is_empty() {
             guard = self.not_empty.wait(guard).unwrap();
         }
 
-        let item = guard
-            .buffer
-            .pop_front()
-            .expect("queue should be non-empty after wait");
+        let item = guard.pop();
         drop(guard);
         self.not_full.notify_one();
         item
@@ -75,11 +106,11 @@ impl<T: Send> BoundedQueue<T> for SafeQueue<T> {
     fn try_push(&self, item: T) -> Result<(), T> {
         let mut guard = self.inner.lock().unwrap();
 
-        if guard.buffer.len() == guard.capacity {
+        if guard.is_full() {
             return Err(item);
         }
 
-        guard.buffer.push_back(item);
+        guard.push(item);
         drop(guard);
         self.not_empty.notify_one();
         Ok(())
@@ -88,7 +119,11 @@ impl<T: Send> BoundedQueue<T> for SafeQueue<T> {
     fn try_pop(&self) -> Option<T> {
         let mut guard = self.inner.lock().unwrap();
 
-        let item = guard.buffer.pop_front();
+        let item = if guard.is_empty() {
+            None
+        } else {
+            Some(guard.pop())
+        };
         drop(guard);
 
         if item.is_some() {
