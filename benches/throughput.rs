@@ -3,7 +3,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kyan_mpmc_queue::{BoundedQueue, SafeQueue};
+use kyan_mpmc_queue::{BoundedQueue, HybridQueue, SafeQueue};
 
 const SENTINEL: Option<usize> = None;
 const ITEMS_PER_PRODUCER: usize = 20_000;
@@ -143,14 +143,21 @@ fn print_result(scenario: &Scenario, result: &BenchResult) {
     );
 }
 
-fn main() {
-    let scenarios = scenarios();
-
-    println!("SafeQueue throughput benchmark");
+fn run_suite<Q>(label: &str, scenarios: &[Scenario])
+where
+    Q: BoundedQueue<Option<usize>> + 'static,
+{
+    println!("{label} throughput benchmark");
     println!("items per producer: {ITEMS_PER_PRODUCER}");
-
-    for scenario in &scenarios {
-        let result = run_scenario::<SafeQueue<Option<usize>>>(scenario);
+    for scenario in scenarios {
+        let result = run_scenario::<Q>(scenario);
         print_result(scenario, &result);
     }
+    println!();
+}
+
+fn main() {
+    let scenarios = scenarios();
+    run_suite::<SafeQueue<Option<usize>>>("SafeQueue", &scenarios);
+    run_suite::<HybridQueue<Option<usize>>>("HybridQueue", &scenarios);
 }

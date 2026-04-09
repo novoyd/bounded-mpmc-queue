@@ -1,3 +1,7 @@
+use std::cell::UnsafeCell;
+use std::hint::spin_loop;
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 pub trait BoundedQueue<T: Send>: Send + Sync {
@@ -134,17 +138,242 @@ impl<T: Send> BoundedQueue<T> for SafeQueue<T> {
     }
 }
 
+struct Slot<T> {
+    sequence: AtomicUsize,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+impl<T> Slot<T> {
+    fn new(sequence: usize) -> Self {
+        Self {
+            sequence: AtomicUsize::new(sequence),
+            value: UnsafeCell::new(MaybeUninit::uninit()),
+        }
+    }
+}
+
+unsafe impl<T: Send> Send for Slot<T> {}
+unsafe impl<T: Send> Sync for Slot<T> {}
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+pub struct HybridQueue<T: Send> {
+    buffer: Box<[Slot<T>]>,
+    logical_capacity: usize,
+    ring_capacity: usize,
+    mask: usize,
+    uses_length_gate: bool,
+    logical_len: AtomicUsize,
+    enqueue_pos: CachePadded<AtomicUsize>,
+    dequeue_pos: CachePadded<AtomicUsize>,
+    wait_mutex: Mutex<()>,
+    not_full: Condvar,
+    not_empty: Condvar,
+}
+
+impl<T: Send> HybridQueue<T> {
+    fn index(&self, position: usize) -> usize {
+        position & self.mask
+    }
+}
+
+impl<T: Send> Drop for HybridQueue<T> {
+    fn drop(&mut self) {
+        let mut position = self.dequeue_pos.0.load(Ordering::Relaxed);
+        let end = self.enqueue_pos.0.load(Ordering::Relaxed);
+
+        while position != end {
+            let index = self.index(position);
+            unsafe {
+                (*self.buffer[index].value.get()).assume_init_drop();
+            }
+            position += 1;
+        }
+    }
+}
+
+impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
+    fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "capacity must be greater than zero");
+        let ring_capacity = capacity.next_power_of_two().max(2);
+
+        let buffer = (0..ring_capacity)
+            .map(Slot::new)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
+        Self {
+            buffer,
+            logical_capacity: capacity,
+            ring_capacity,
+            mask: ring_capacity - 1,
+            uses_length_gate: ring_capacity != capacity,
+            logical_len: AtomicUsize::new(0),
+            enqueue_pos: CachePadded(AtomicUsize::new(0)),
+            dequeue_pos: CachePadded(AtomicUsize::new(0)),
+            wait_mutex: Mutex::new(()),
+            not_full: Condvar::new(),
+            not_empty: Condvar::new(),
+        }
+    }
+
+    fn push(&self, item: T) {
+        let mut pending = item;
+
+        loop {
+            match <Self as BoundedQueue<T>>::try_push(self, pending) {
+                Ok(()) => return,
+                Err(item) => pending = item,
+            }
+
+            let mut waiter = self.wait_mutex.lock().unwrap();
+            loop {
+                match <Self as BoundedQueue<T>>::try_push(self, pending) {
+                    Ok(()) => return,
+                    Err(item) => pending = item,
+                }
+                waiter = self.not_full.wait(waiter).unwrap();
+            }
+        }
+    }
+
+    fn pop(&self) -> T {
+        loop {
+            if let Some(item) = <Self as BoundedQueue<T>>::try_pop(self) {
+                return item;
+            }
+
+            let mut waiter = self.wait_mutex.lock().unwrap();
+            loop {
+                if let Some(item) = <Self as BoundedQueue<T>>::try_pop(self) {
+                    return item;
+                }
+                waiter = self.not_empty.wait(waiter).unwrap();
+            }
+        }
+    }
+
+    fn try_push(&self, item: T) -> Result<(), T> {
+        let mut pending = Some(item);
+
+        if self.uses_length_gate {
+            loop {
+                let len = self.logical_len.load(Ordering::Acquire);
+                if len == self.logical_capacity {
+                    return Err(
+                        pending
+                            .take()
+                            .expect("full queue should return the original item"),
+                    );
+                }
+
+                if self
+                    .logical_len
+                    .compare_exchange_weak(len, len + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+
+        loop {
+            let position = self.enqueue_pos.0.load(Ordering::Relaxed);
+            let slot = &self.buffer[self.index(position)];
+            let sequence = slot.sequence.load(Ordering::Acquire);
+            let difference = sequence as isize - position as isize;
+
+            if difference == 0 {
+                if self
+                    .enqueue_pos
+                    .0
+                    .compare_exchange_weak(
+                        position,
+                        position + 1,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    unsafe {
+                        (*slot.value.get())
+                            .write(pending.take().expect("push should own an item"));
+                    }
+                    slot.sequence.store(position + 1, Ordering::Release);
+                    self.not_empty.notify_one();
+                    return Ok(());
+                }
+            } else if difference < 0 {
+                if self.uses_length_gate {
+                    spin_loop();
+                } else {
+                    return Err(
+                        pending
+                            .take()
+                            .expect("full queue should return the original item"),
+                    );
+                }
+            } else {
+                spin_loop();
+            }
+        }
+    }
+
+    fn try_pop(&self) -> Option<T> {
+        if self.uses_length_gate && self.logical_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+
+        loop {
+            let position = self.dequeue_pos.0.load(Ordering::Relaxed);
+            let slot = &self.buffer[self.index(position)];
+            let sequence = slot.sequence.load(Ordering::Acquire);
+            let difference = sequence as isize - (position + 1) as isize;
+
+            if difference == 0 {
+                if self
+                    .dequeue_pos
+                    .0
+                    .compare_exchange_weak(
+                        position,
+                        position + 1,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    let item = unsafe { (*slot.value.get()).assume_init_read() };
+                    slot.sequence
+                        .store(position + self.ring_capacity, Ordering::Release);
+                    if self.uses_length_gate {
+                        self.logical_len.fetch_sub(1, Ordering::Release);
+                    }
+                    self.not_full.notify_one();
+                    return Some(item);
+                }
+            } else if difference < 0 {
+                return None;
+            } else {
+                spin_loop();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BoundedQueue, SafeQueue};
+    use super::{BoundedQueue, HybridQueue, SafeQueue};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    #[test]
-    fn fifo_single_thread() {
-        let queue = SafeQueue::new(4);
+    fn fifo_single_thread_for<Q>()
+    where
+        Q: BoundedQueue<usize>,
+    {
+        let queue = Q::new(4);
         queue.push(10);
         queue.push(20);
         queue.push(30);
@@ -154,9 +383,11 @@ mod tests {
         assert_eq!(queue.pop(), 30);
     }
 
-    #[test]
-    fn try_methods_full_and_empty() {
-        let queue = SafeQueue::new(2);
+    fn try_methods_full_and_empty_for<Q>()
+    where
+        Q: BoundedQueue<usize>,
+    {
+        let queue = Q::new(2);
 
         assert_eq!(queue.try_pop(), None);
         assert_eq!(queue.try_push(1), Ok(()));
@@ -167,9 +398,11 @@ mod tests {
         assert_eq!(queue.try_pop(), None);
     }
 
-    #[test]
-    fn push_blocks_until_space_is_available() {
-        let queue = Arc::new(SafeQueue::new(1));
+    fn push_blocks_until_space_is_available_for<Q>()
+    where
+        Q: BoundedQueue<usize> + 'static,
+    {
+        let queue = Arc::new(Q::new(1));
         queue.push(1);
 
         let started = Arc::new(AtomicUsize::new(0));
@@ -200,9 +433,11 @@ mod tests {
         assert_eq!(queue.pop(), 2);
     }
 
-    #[test]
-    fn pop_blocks_until_item_arrives() {
-        let queue = Arc::new(SafeQueue::new(1));
+    fn pop_blocks_until_item_arrives_for<Q>()
+    where
+        Q: BoundedQueue<usize> + 'static,
+    {
+        let queue = Arc::new(Q::new(1));
         let result = Arc::new(Mutex::new(None));
 
         let queue_clone = Arc::clone(&queue);
@@ -221,14 +456,16 @@ mod tests {
         assert_eq!(*result.lock().unwrap(), Some(42));
     }
 
-    #[test]
-    fn mpmc_all_values_consumed_once() {
+    fn mpmc_all_values_consumed_once_for<Q>()
+    where
+        Q: BoundedQueue<usize> + 'static,
+    {
         let producers = 4usize;
         let consumers = 4usize;
         let items_per_producer = 2_000usize;
         let total_items = producers * items_per_producer;
 
-        let queue = Arc::new(SafeQueue::new(64));
+        let queue = Arc::new(Q::new(64));
         let start = Arc::new(Barrier::new(producers + consumers + 1));
         let pop_claim = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(Mutex::new(Vec::with_capacity(total_items)));
@@ -275,5 +512,55 @@ mod tests {
         values.sort_unstable();
         let expected: Vec<usize> = (0..total_items).collect();
         assert_eq!(values, expected);
+    }
+
+    #[test]
+    fn safe_fifo_single_thread() {
+        fifo_single_thread_for::<SafeQueue<usize>>();
+    }
+
+    #[test]
+    fn hybrid_fifo_single_thread() {
+        fifo_single_thread_for::<HybridQueue<usize>>();
+    }
+
+    #[test]
+    fn safe_try_methods_full_and_empty() {
+        try_methods_full_and_empty_for::<SafeQueue<usize>>();
+    }
+
+    #[test]
+    fn hybrid_try_methods_full_and_empty() {
+        try_methods_full_and_empty_for::<HybridQueue<usize>>();
+    }
+
+    #[test]
+    fn safe_push_blocks_until_space_is_available() {
+        push_blocks_until_space_is_available_for::<SafeQueue<usize>>();
+    }
+
+    #[test]
+    fn hybrid_push_blocks_until_space_is_available() {
+        push_blocks_until_space_is_available_for::<HybridQueue<usize>>();
+    }
+
+    #[test]
+    fn safe_pop_blocks_until_item_arrives() {
+        pop_blocks_until_item_arrives_for::<SafeQueue<usize>>();
+    }
+
+    #[test]
+    fn hybrid_pop_blocks_until_item_arrives() {
+        pop_blocks_until_item_arrives_for::<HybridQueue<usize>>();
+    }
+
+    #[test]
+    fn safe_mpmc_all_values_consumed_once() {
+        mpmc_all_values_consumed_once_for::<SafeQueue<usize>>();
+    }
+
+    #[test]
+    fn hybrid_mpmc_all_values_consumed_once() {
+        mpmc_all_values_consumed_once_for::<HybridQueue<usize>>();
     }
 }
