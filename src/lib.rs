@@ -28,6 +28,7 @@ struct Inner<T> {
     tail: usize,
     len: usize,
     capacity: usize,
+    wrap_mask: Option<usize>,
 }
 
 impl<T> Inner<T> {
@@ -38,6 +39,15 @@ impl<T> Inner<T> {
             tail: 0,
             len: 0,
             capacity,
+            wrap_mask: capacity.is_power_of_two().then_some(capacity - 1),
+        }
+    }
+
+    #[inline(always)]
+    fn advance(&self, index: usize) -> usize {
+        match self.wrap_mask {
+            Some(mask) => (index + 1) & mask,
+            None => (index + 1) % self.capacity,
         }
     }
 
@@ -51,7 +61,7 @@ impl<T> Inner<T> {
 
     fn push(&mut self, item: T) {
         self.buffer[self.tail] = Some(item);
-        self.tail = (self.tail + 1) % self.capacity;
+        self.tail = self.advance(self.tail);
         self.len += 1;
     }
 
@@ -59,7 +69,7 @@ impl<T> Inner<T> {
         let item = self.buffer[self.head]
             .take()
             .expect("queue slot should contain an item");
-        self.head = (self.head + 1) % self.capacity;
+        self.head = self.advance(self.head);
         self.len -= 1;
         item
     }
