@@ -877,8 +877,11 @@ mod tests {
             .unwrap()
     }
 
-    fn safe_try_methods_and_blocking_ops_interleave_correctly() {
-        let queue = Arc::new(SafeQueue::new(2));
+    fn try_methods_and_blocking_ops_interleave_correctly_for<Q>()
+    where
+        Q: BoundedQueue<usize> + 'static,
+    {
+        let queue = Arc::new(Q::new(2));
 
         assert_eq!(queue.try_pop(), None);
         assert_eq!(queue.try_push(1), Ok(()));
@@ -939,6 +942,55 @@ mod tests {
         consumer.join().unwrap();
         assert_eq!(*consumer_result.lock().unwrap(), Some(5));
         assert_eq!(queue.try_pop(), None);
+    }
+
+    struct DropTracker {
+        id: usize,
+        drop_counts: Arc<Vec<AtomicUsize>>,
+    }
+
+    impl DropTracker {
+        fn new(id: usize, drop_counts: Arc<Vec<AtomicUsize>>) -> Self {
+            Self { id, drop_counts }
+        }
+    }
+
+    impl Drop for DropTracker {
+        fn drop(&mut self) {
+            self.drop_counts[self.id].fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn dropping_queue_releases_remaining_items_exactly_once_for<Q>()
+    where
+        Q: BoundedQueue<DropTracker>,
+    {
+        let drop_counts = Arc::new((0..4).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+        let queue = Q::new(3);
+
+        queue.push(DropTracker::new(0, Arc::clone(&drop_counts)));
+        queue.push(DropTracker::new(1, Arc::clone(&drop_counts)));
+        queue.push(DropTracker::new(2, Arc::clone(&drop_counts)));
+
+        let popped = queue.pop();
+        queue.push(DropTracker::new(3, Arc::clone(&drop_counts)));
+
+        drop(queue);
+
+        assert_eq!(drop_counts[0].load(Ordering::SeqCst), 0);
+        assert_eq!(drop_counts[1].load(Ordering::SeqCst), 1);
+        assert_eq!(drop_counts[2].load(Ordering::SeqCst), 1);
+        assert_eq!(drop_counts[3].load(Ordering::SeqCst), 1);
+
+        drop(popped);
+
+        for (id, counter) in drop_counts.iter().enumerate() {
+            assert_eq!(
+                counter.load(Ordering::SeqCst),
+                1,
+                "item {id} should be dropped exactly once"
+            );
+        }
     }
 
     fn safe_longer_stress_under_contention() {
@@ -1046,7 +1098,22 @@ mod tests {
 
     #[test]
     fn safe_try_methods_and_blocking_ops_work_together() {
-        safe_try_methods_and_blocking_ops_interleave_correctly();
+        try_methods_and_blocking_ops_interleave_correctly_for::<SafeQueue<usize>>();
+    }
+
+    #[test]
+    fn hybrid_try_methods_and_blocking_ops_work_together() {
+        try_methods_and_blocking_ops_interleave_correctly_for::<HybridQueue<usize>>();
+    }
+
+    #[test]
+    fn safe_drop_releases_remaining_items_exactly_once() {
+        dropping_queue_releases_remaining_items_exactly_once_for::<SafeQueue<DropTracker>>();
+    }
+
+    #[test]
+    fn hybrid_drop_releases_remaining_items_exactly_once() {
+        dropping_queue_releases_remaining_items_exactly_once_for::<HybridQueue<DropTracker>>();
     }
 
     #[test]
