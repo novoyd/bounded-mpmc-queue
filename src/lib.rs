@@ -645,6 +645,164 @@ mod tests {
         assert_eq!(queue.try_pop(), None);
     }
 
+    fn safe_collect_all_values(
+        capacity: usize,
+        producers: usize,
+        consumers: usize,
+        items_per_producer: usize,
+    ) -> Vec<usize> {
+        let total_items = producers * items_per_producer;
+        let queue = Arc::new(SafeQueue::new(capacity));
+        let start = Arc::new(Barrier::new(producers + consumers + 1));
+        let pop_claim = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::with_capacity(total_items)));
+
+        let mut handles = Vec::new();
+
+        for producer_id in 0..producers {
+            let queue = Arc::clone(&queue);
+            let start = Arc::clone(&start);
+            handles.push(thread::spawn(move || {
+                start.wait();
+                let base = producer_id * items_per_producer;
+                for value in 0..items_per_producer {
+                    queue.push(base + value);
+                }
+            }));
+        }
+
+        for _ in 0..consumers {
+            let queue = Arc::clone(&queue);
+            let start = Arc::clone(&start);
+            let pop_claim = Arc::clone(&pop_claim);
+            let seen = Arc::clone(&seen);
+            handles.push(thread::spawn(move || {
+                start.wait();
+                loop {
+                    let claim = pop_claim.fetch_add(1, Ordering::Relaxed);
+                    if claim >= total_items {
+                        break;
+                    }
+                    let value = queue.pop();
+                    seen.lock().unwrap().push(value);
+                }
+            }));
+        }
+
+        start.wait();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        Arc::try_unwrap(seen)
+            .expect("all test workers should be done")
+            .into_inner()
+            .unwrap()
+    }
+
+    fn safe_try_methods_and_blocking_ops_interleave_correctly() {
+        let queue = Arc::new(SafeQueue::new(2));
+
+        assert_eq!(queue.try_pop(), None);
+        assert_eq!(queue.try_push(1), Ok(()));
+        assert_eq!(queue.try_push(2), Ok(()));
+        assert_eq!(queue.try_push(3), Err(3));
+
+        let producer_started = Arc::new(AtomicUsize::new(0));
+        let producer_finished = Arc::new(AtomicUsize::new(0));
+        let queue_clone = Arc::clone(&queue);
+        let producer_started_clone = Arc::clone(&producer_started);
+        let producer_finished_clone = Arc::clone(&producer_finished);
+
+        let producer = thread::spawn(move || {
+            producer_started_clone.store(1, Ordering::SeqCst);
+            queue_clone.push(4);
+            producer_finished_clone.store(1, Ordering::SeqCst);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while producer_started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "blocking producer never started");
+            thread::yield_now();
+        }
+
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(producer_finished.load(Ordering::SeqCst), 0);
+
+        assert_eq!(queue.try_pop(), Some(1));
+        producer.join().unwrap();
+        assert_eq!(producer_finished.load(Ordering::SeqCst), 1);
+
+        assert_eq!(queue.try_pop(), Some(2));
+        assert_eq!(queue.try_pop(), Some(4));
+        assert_eq!(queue.try_pop(), None);
+
+        let consumer_started = Arc::new(AtomicUsize::new(0));
+        let consumer_result = Arc::new(Mutex::new(None));
+        let queue_clone = Arc::clone(&queue);
+        let consumer_started_clone = Arc::clone(&consumer_started);
+        let consumer_result_clone = Arc::clone(&consumer_result);
+
+        let consumer = thread::spawn(move || {
+            consumer_started_clone.store(1, Ordering::SeqCst);
+            let value = queue_clone.pop();
+            *consumer_result_clone.lock().unwrap() = Some(value);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while consumer_started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "blocking consumer never started");
+            thread::yield_now();
+        }
+
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(*consumer_result.lock().unwrap(), None);
+
+        assert_eq!(queue.try_push(5), Ok(()));
+        consumer.join().unwrap();
+        assert_eq!(*consumer_result.lock().unwrap(), Some(5));
+        assert_eq!(queue.try_pop(), None);
+    }
+
+    fn safe_longer_stress_under_contention() {
+        let mut values = safe_collect_all_values(17, 8, 8, 4_000);
+        values.sort_unstable();
+        let expected: Vec<usize> = (0..(8 * 4_000)).collect();
+        assert_eq!(values, expected);
+    }
+
+    fn safe_pseudo_randomized_capacities_preserve_all_values_helper() {
+        let mut seed = 0xC0FFEEusize;
+
+        for _ in 0..8 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let capacity = 1 + (seed % 31);
+
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let producers = 2 + (seed % 4);
+
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let consumers = 2 + (seed % 4);
+
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let items_per_producer = 200 + (seed % 300);
+
+            let mut values =
+                safe_collect_all_values(capacity, producers, consumers, items_per_producer);
+            values.sort_unstable();
+            let expected: Vec<usize> = (0..(producers * items_per_producer)).collect();
+            assert_eq!(values, expected, "failed for capacity {capacity}");
+        }
+    }
+
+    fn safe_soak_under_contention() {
+        let mut values = safe_collect_all_values(17, 8, 8, 20_000);
+        values.sort_unstable();
+        let expected: Vec<usize> = (0..(8 * 20_000)).collect();
+        assert_eq!(values, expected);
+    }
+
     #[test]
     fn safe_fifo_single_thread() {
         fifo_single_thread_for::<SafeQueue<usize>>();
@@ -698,5 +856,26 @@ mod tests {
     #[test]
     fn safe_non_power_of_two_capacity_wraps_correctly() {
         safe_wraps_correctly_with_non_power_of_two_capacity();
+    }
+
+    #[test]
+    fn safe_try_methods_and_blocking_ops_work_together() {
+        safe_try_methods_and_blocking_ops_interleave_correctly();
+    }
+
+    #[test]
+    fn safe_longer_stress_under_contention_preserves_all_values() {
+        safe_longer_stress_under_contention();
+    }
+
+    #[test]
+    fn safe_pseudo_randomized_capacities_preserve_all_values() {
+        safe_pseudo_randomized_capacities_preserve_all_values_helper();
+    }
+
+    #[test]
+    #[ignore = "long-running soak test for manual stress runs"]
+    fn safe_soak_under_contention_preserves_all_values() {
+        safe_soak_under_contention();
     }
 }
