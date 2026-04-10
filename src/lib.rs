@@ -625,6 +625,26 @@ mod tests {
         assert_eq!(values, expected);
     }
 
+    fn safe_wraps_correctly_with_non_power_of_two_capacity() {
+        let queue = SafeQueue::new(3);
+
+        queue.push(10);
+        queue.push(20);
+        queue.push(30);
+
+        assert_eq!(queue.pop(), 10);
+        assert_eq!(queue.pop(), 20);
+
+        queue.push(40);
+        queue.push(50);
+
+        assert_eq!(queue.try_push(60), Err(60));
+        assert_eq!(queue.pop(), 30);
+        assert_eq!(queue.pop(), 40);
+        assert_eq!(queue.pop(), 50);
+        assert_eq!(queue.try_pop(), None);
+    }
+
     #[test]
     fn safe_fifo_single_thread() {
         fifo_single_thread_for::<SafeQueue<usize>>();
@@ -673,5 +693,10 @@ mod tests {
     #[test]
     fn hybrid_mpmc_all_values_consumed_once() {
         mpmc_all_values_consumed_once_for::<HybridQueue<usize>>();
+    }
+
+    #[test]
+    fn safe_non_power_of_two_capacity_wraps_correctly() {
+        safe_wraps_correctly_with_non_power_of_two_capacity();
     }
 }
