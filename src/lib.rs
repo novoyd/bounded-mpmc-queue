@@ -162,7 +162,13 @@ impl<T> Slot<T> {
     }
 }
 
+// SAFETY: A `Slot<T>` only becomes movable across threads when `T: Send`.
+// The queue's atomic position and sequence protocol ensures that at most one
+// producer or consumer has exclusive access to the payload for a given round.
 unsafe impl<T: Send> Send for Slot<T> {}
+// SAFETY: Shared references to a slot are safe because readers and writers only
+// touch `value` after claiming the slot through atomics and observing the
+// expected sequence state for that round.
 unsafe impl<T: Send> Sync for Slot<T> {}
 
 #[repr(align(64))]
@@ -172,6 +178,8 @@ const SPIN_LIMIT: usize = 64;
 
 #[inline(always)]
 fn spin_backoff(spins: &mut usize) {
+    // Exponential backoff reduces cache-line ping-pong under contention while
+    // still letting lightly contended cases stay very cheap.
     for _ in 0..*spins {
         spin_loop();
     }
@@ -211,6 +219,9 @@ impl<T: Send> HybridQueue<T> {
 
         if self.uses_length_gate {
             loop {
+                // Acquire pairs with the Release decrement in `try_pop_core` so
+                // producers see newly freed logical capacity before deciding the
+                // queue is still full.
                 let len = self.logical_len.load(Ordering::Acquire);
                 if len == self.logical_capacity {
                     return Err(
@@ -222,6 +233,8 @@ impl<T: Send> HybridQueue<T> {
 
                 if self
                     .logical_len
+                    // AcqRel reserves one logical slot while synchronizing with
+                    // other producers using the non-power-of-two length gate.
                     .compare_exchange_weak(len, len + 1, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
@@ -231,8 +244,13 @@ impl<T: Send> HybridQueue<T> {
         }
 
         loop {
+            // Relaxed is enough for the position counter because it only grants
+            // slot ownership. Visibility of the payload is published via the
+            // per-slot sequence Acquire/Release pair below.
             let position = self.enqueue_pos.0.load(Ordering::Relaxed);
             let slot = &self.buffer[self.index(position)];
+            // Acquire synchronizes with the consumer's Release store when the
+            // slot is handed back to producers for this round.
             let sequence = slot.sequence.load(Ordering::Acquire);
             let difference = sequence as isize - position as isize;
 
@@ -248,10 +266,18 @@ impl<T: Send> HybridQueue<T> {
                     )
                     .is_ok()
                 {
+                    // SAFETY: This producer observed that the slot was ready for
+                    // `position` and won the CAS on `enqueue_pos`, so no other
+                    // producer can write this round's payload into the slot.
+                    // Consumers cannot read the payload until the Release store
+                    // to `sequence` below publishes it.
                     unsafe {
                         (*slot.value.get())
                             .write(pending.take().expect("push should own an item"));
                     }
+                    // Release publishes the payload write so a consumer that
+                    // later observes `sequence == position + 1` via Acquire sees
+                    // the fully initialized item.
                     slot.sequence.store(position + 1, Ordering::Release);
                     return Ok(());
                 }
@@ -277,13 +303,20 @@ impl<T: Send> HybridQueue<T> {
     fn try_pop_core(&self) -> Option<T> {
         let mut spins = 1usize;
 
+        // Acquire pairs with the producer-side AcqRel increment so consumers
+        // can observe newly published logical occupancy in the length-gated
+        // non-power-of-two case.
         if self.uses_length_gate && self.logical_len.load(Ordering::Acquire) == 0 {
             return None;
         }
 
         loop {
+            // Relaxed is enough for the position counter because the sequence
+            // number, not the index itself, carries the payload visibility edge.
             let position = self.dequeue_pos.0.load(Ordering::Relaxed);
             let slot = &self.buffer[self.index(position)];
+            // Acquire synchronizes with the producer's Release store that
+            // published the payload for this dequeue round.
             let sequence = slot.sequence.load(Ordering::Acquire);
             let difference = sequence as isize - (position + 1) as isize;
 
@@ -299,10 +332,19 @@ impl<T: Send> HybridQueue<T> {
                     )
                     .is_ok()
                 {
+                    // SAFETY: This consumer observed the published sequence for
+                    // `position` and won the CAS on `dequeue_pos`, so it has
+                    // exclusive ownership of the initialized payload for this
+                    // round and can move it out exactly once.
                     let item = unsafe { (*slot.value.get()).assume_init_read() };
+                    // Release hands the slot back to future producers after the
+                    // payload has been fully consumed.
                     slot.sequence
                         .store(position + self.ring_capacity, Ordering::Release);
                     if self.uses_length_gate {
+                        // Release makes the logical capacity increment visible
+                        // to later producers that check the length gate via
+                        // Acquire before deciding the queue is still full.
                         self.logical_len.fetch_sub(1, Ordering::Release);
                     }
                     return Some(item);
@@ -322,6 +364,7 @@ impl<T: Send> HybridQueue<T> {
             return;
         }
 
+        // Release publishes the wake epoch bump before notifying a waiter.
         self.not_full_epoch.fetch_add(1, Ordering::Release);
         self.not_full.notify_one();
     }
@@ -332,6 +375,7 @@ impl<T: Send> HybridQueue<T> {
             return;
         }
 
+        // Release publishes the wake epoch bump before notifying a waiter.
         self.not_empty_epoch.fetch_add(1, Ordering::Release);
         self.not_empty.notify_one();
     }
@@ -344,8 +388,16 @@ impl<T: Send> Drop for HybridQueue<T> {
 
         while position != end {
             let index = self.index(position);
-            unsafe {
-                (*self.buffer[index].value.get()).assume_init_drop();
+            let slot = &self.buffer[index];
+            let sequence = slot.sequence.load(Ordering::Acquire);
+
+            if sequence == position + 1 {
+                // SAFETY: During drop there are no remaining queue operations,
+                // and `sequence == position + 1` means this slot still holds a
+                // published, initialized item that has not been dequeued yet.
+                unsafe {
+                    (*slot.value.get()).assume_init_drop();
+                }
             }
             position += 1;
         }
