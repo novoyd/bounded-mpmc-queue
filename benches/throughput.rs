@@ -372,10 +372,159 @@ where
     println!();
 }
 
+// =============================================================================
+// Latency benchmark
+//
+// Throughput numbers answer "how many ops/sec can the queue sustain?".
+// For a trading system, the money metric is usually tail latency: if 99% of
+// pushes take 200ns but 1% take 500us, a market-making strategy gets picked
+// off on those tail events. This suite records per-op nanos and reports
+// p50/p95/p99/p99.9 push and pop latency under balanced contention.
+// =============================================================================
+
+const LATENCY_SAMPLES_PER_THREAD: usize = 50_000;
+const LATENCY_CAPACITY: usize = 1024;
+
+struct LatencyStats {
+    push_p50: u64,
+    push_p95: u64,
+    push_p99: u64,
+    push_p999: u64,
+    push_max: u64,
+    pop_p50: u64,
+    pop_p95: u64,
+    pop_p99: u64,
+    pop_p999: u64,
+    pop_max: u64,
+}
+
+fn percentile_ns(sorted: &[u64], p: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx]
+}
+
+fn run_latency_scenario<Q>(producers: usize, consumers: usize) -> LatencyStats
+where
+    Q: BoundedQueue<usize> + 'static,
+{
+    let queue = Arc::new(Q::new(LATENCY_CAPACITY));
+
+    // Pre-fill to half capacity so neither producers nor consumers start in
+    // the degenerate full/empty state. That biases the first few samples
+    // heavily toward the slow path and distorts the distribution.
+    for i in 0..LATENCY_CAPACITY / 2 {
+        queue.try_push(i).expect("prefill should fit");
+    }
+
+    let barrier = Arc::new(Barrier::new(producers + consumers));
+
+    let mut producer_handles = Vec::with_capacity(producers);
+    let mut consumer_handles = Vec::with_capacity(consumers);
+
+    for _ in 0..producers {
+        let queue = Arc::clone(&queue);
+        let barrier = Arc::clone(&barrier);
+        producer_handles.push(thread::spawn(move || {
+            let mut samples = Vec::with_capacity(LATENCY_SAMPLES_PER_THREAD);
+            barrier.wait();
+            for i in 0..LATENCY_SAMPLES_PER_THREAD {
+                let start = Instant::now();
+                queue.push(i);
+                let elapsed = start.elapsed().as_nanos() as u64;
+                samples.push(elapsed);
+            }
+            samples
+        }));
+    }
+
+    for _ in 0..consumers {
+        let queue = Arc::clone(&queue);
+        let barrier = Arc::clone(&barrier);
+        consumer_handles.push(thread::spawn(move || {
+            let mut samples = Vec::with_capacity(LATENCY_SAMPLES_PER_THREAD);
+            barrier.wait();
+            for _ in 0..LATENCY_SAMPLES_PER_THREAD {
+                let start = Instant::now();
+                let _ = black_box(queue.pop());
+                let elapsed = start.elapsed().as_nanos() as u64;
+                samples.push(elapsed);
+            }
+            samples
+        }));
+    }
+
+    let mut push_nanos = Vec::with_capacity(producers * LATENCY_SAMPLES_PER_THREAD);
+    for handle in producer_handles {
+        push_nanos.extend(handle.join().unwrap());
+    }
+
+    let mut pop_nanos = Vec::with_capacity(consumers * LATENCY_SAMPLES_PER_THREAD);
+    for handle in consumer_handles {
+        pop_nanos.extend(handle.join().unwrap());
+    }
+
+    push_nanos.sort_unstable();
+    pop_nanos.sort_unstable();
+
+    LatencyStats {
+        push_p50: percentile_ns(&push_nanos, 0.50),
+        push_p95: percentile_ns(&push_nanos, 0.95),
+        push_p99: percentile_ns(&push_nanos, 0.99),
+        push_p999: percentile_ns(&push_nanos, 0.999),
+        push_max: *push_nanos.last().unwrap_or(&0),
+        pop_p50: percentile_ns(&pop_nanos, 0.50),
+        pop_p95: percentile_ns(&pop_nanos, 0.95),
+        pop_p99: percentile_ns(&pop_nanos, 0.99),
+        pop_p999: percentile_ns(&pop_nanos, 0.999),
+        pop_max: *pop_nanos.last().unwrap_or(&0),
+    }
+}
+
+fn print_latency_header() {
+    println!(
+        "  {:<11} | {:>6} {:>6} {:>6} {:>7} {:>7} | {:>6} {:>6} {:>6} {:>7} {:>7}",
+        "scenario",
+        "push50", "push95", "push99", "push999", "pushMx",
+        "pop50", "pop95", "pop99", "pop999", "popMx"
+    );
+    println!(
+        "  {:<11} | {:>6} {:>6} {:>6} {:>7} {:>7} | {:>6} {:>6} {:>6} {:>7} {:>7}",
+        "", "ns", "ns", "ns", "ns", "ns", "ns", "ns", "ns", "ns", "ns"
+    );
+}
+
+fn print_latency_row(label: &str, stats: &LatencyStats) {
+    println!(
+        "  {:<11} | {:>6} {:>6} {:>6} {:>7} {:>7} | {:>6} {:>6} {:>6} {:>7} {:>7}",
+        label,
+        stats.push_p50, stats.push_p95, stats.push_p99, stats.push_p999, stats.push_max,
+        stats.pop_p50, stats.pop_p95, stats.pop_p99, stats.pop_p999, stats.pop_max,
+    );
+}
+
+fn run_latency_suite<Q>(label: &str)
+where
+    Q: BoundedQueue<usize> + 'static,
+{
+    println!("── {label} latency (nanoseconds, cap {LATENCY_CAPACITY}, {LATENCY_SAMPLES_PER_THREAD} samples/thread) ──");
+    print_latency_header();
+    for (p, c) in [(1usize, 1usize), (4, 4), (16, 16)] {
+        let stats = run_latency_scenario::<Q>(p, c);
+        let label = format!("{p:>2}P/{c:>2}C");
+        print_latency_row(&label, &stats);
+    }
+    println!();
+}
+
 fn main() {
     let scenarios = scenarios();
     run_suite::<SafeQueue<Option<usize>>>("SafeQueue", &scenarios);
     run_suite::<HybridQueue<Option<usize>>>("HybridQueue", &scenarios);
     run_try_suite::<SafeQueue<Option<usize>>>("SafeQueue");
     run_try_suite::<HybridQueue<Option<usize>>>("HybridQueue");
+    run_latency_suite::<SafeQueue<usize>>("SafeQueue");
+    run_latency_suite::<HybridQueue<usize>>("HybridQueue");
 }

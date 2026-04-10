@@ -1,7 +1,7 @@
 use std::cell::UnsafeCell;
 use std::hint::spin_loop;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 pub trait BoundedQueue<T: Send>: Send + Sync {
@@ -360,6 +360,14 @@ impl<T: Send> HybridQueue<T> {
 
     #[inline(always)]
     fn signal_not_full(&self) {
+        // SeqCst fence pairs with the matching fence in `push`'s slow path
+        // after `producer_waiters.fetch_add`. Without this fence the store
+        // (state change in try_pop_core) and the load (producer_waiters)
+        // could be reordered relative to the symmetric store-load in the
+        // waiter, allowing both threads to miss each other and the waiter
+        // to sleep forever. This is the standard SC-fence cure for the
+        // Dekker-style store-load race in eventcount notification.
+        fence(Ordering::SeqCst);
         if self.producer_waiters.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -371,6 +379,8 @@ impl<T: Send> HybridQueue<T> {
 
     #[inline(always)]
     fn signal_not_empty(&self) {
+        // See `signal_not_full` for the SC fence rationale.
+        fence(Ordering::SeqCst);
         if self.consumer_waiters.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -449,7 +459,19 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
         }
 
         self.producer_waiters.fetch_add(1, Ordering::AcqRel);
+        // SC fence pairs with the matching fence in `signal_not_full`. This
+        // prevents the producer_waiters store from being reordered after the
+        // try_push_core state load below, which would allow the symmetric
+        // notifier to miss the waiter registration and skip the wake.
+        fence(Ordering::SeqCst);
         loop {
+            // Snapshot the epoch BEFORE checking state. Any signal that fires
+            // between this load and the wait_while below will leave the epoch
+            // strictly greater than `epoch`, causing the predicate to return
+            // false and the wait to skip. Snapshotting after the state check
+            // would race: a signal between the failed try_push and the
+            // snapshot would be absorbed into the new baseline and lost.
+            let epoch = self.not_full_epoch.load(Ordering::Acquire);
             match self.try_push_core(pending) {
                 Ok(()) => {
                     self.producer_waiters.fetch_sub(1, Ordering::AcqRel);
@@ -459,7 +481,6 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
                 Err(returned) => pending = returned,
             }
 
-            let epoch = self.not_full_epoch.load(Ordering::Acquire);
             let mut waiter = self.producer_wait_mutex.lock().unwrap();
             if self.not_full_epoch.load(Ordering::Acquire) != epoch {
                 drop(waiter);
@@ -484,14 +505,20 @@ impl<T: Send> BoundedQueue<T> for HybridQueue<T> {
         }
 
         self.consumer_waiters.fetch_add(1, Ordering::AcqRel);
+        // SC fence pairs with the matching fence in `signal_not_empty`. See
+        // `push` for the SC-fence rationale.
+        fence(Ordering::SeqCst);
         loop {
+            // Snapshot the epoch BEFORE checking state. See `push` for the
+            // reasoning: snapshotting after the state check would lose a
+            // signal that fires between the failed try_pop and the snapshot.
+            let epoch = self.not_empty_epoch.load(Ordering::Acquire);
             if let Some(item) = self.try_pop_core() {
                 self.consumer_waiters.fetch_sub(1, Ordering::AcqRel);
                 self.signal_not_full();
                 return item;
             }
 
-            let epoch = self.not_empty_epoch.load(Ordering::Acquire);
             let mut waiter = self.consumer_wait_mutex.lock().unwrap();
             if self.not_empty_epoch.load(Ordering::Acquire) != epoch {
                 drop(waiter);
@@ -695,6 +722,103 @@ mod tests {
         assert_eq!(queue.pop(), 40);
         assert_eq!(queue.pop(), 50);
         assert_eq!(queue.try_pop(), None);
+    }
+
+    fn hybrid_wraps_correctly_with_non_power_of_two_capacity() {
+        // Capacity 5 forces HybridQueue into its `uses_length_gate` path,
+        // since 5 rounds up to a ring capacity of 8 and the logical capacity
+        // must be enforced by the length-gate CAS in try_push_core.
+        let queue = HybridQueue::new(5);
+
+        queue.push(10);
+        queue.push(20);
+        queue.push(30);
+        queue.push(40);
+        queue.push(50);
+
+        assert_eq!(queue.try_push(60), Err(60));
+
+        assert_eq!(queue.pop(), 10);
+        assert_eq!(queue.pop(), 20);
+
+        queue.push(60);
+        queue.push(70);
+        assert_eq!(queue.try_push(80), Err(80));
+
+        assert_eq!(queue.pop(), 30);
+        assert_eq!(queue.pop(), 40);
+        assert_eq!(queue.pop(), 50);
+        assert_eq!(queue.pop(), 60);
+        assert_eq!(queue.pop(), 70);
+        assert_eq!(queue.try_pop(), None);
+    }
+
+    fn hybrid_collect_all_values(
+        capacity: usize,
+        producers: usize,
+        consumers: usize,
+        items_per_producer: usize,
+    ) -> Vec<usize> {
+        let total_items = producers * items_per_producer;
+        let queue = Arc::new(HybridQueue::new(capacity));
+        let start = Arc::new(Barrier::new(producers + consumers + 1));
+        let pop_claim = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::with_capacity(total_items)));
+
+        let mut handles = Vec::new();
+
+        for producer_id in 0..producers {
+            let queue = Arc::clone(&queue);
+            let start = Arc::clone(&start);
+            handles.push(thread::spawn(move || {
+                start.wait();
+                let base = producer_id * items_per_producer;
+                for value in 0..items_per_producer {
+                    queue.push(base + value);
+                }
+            }));
+        }
+
+        for _ in 0..consumers {
+            let queue = Arc::clone(&queue);
+            let start = Arc::clone(&start);
+            let pop_claim = Arc::clone(&pop_claim);
+            let seen = Arc::clone(&seen);
+            handles.push(thread::spawn(move || {
+                start.wait();
+                loop {
+                    let claim = pop_claim.fetch_add(1, Ordering::Relaxed);
+                    if claim >= total_items {
+                        break;
+                    }
+                    let value = queue.pop();
+                    seen.lock().unwrap().push(value);
+                }
+            }));
+        }
+
+        start.wait();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        Arc::try_unwrap(seen)
+            .expect("all test workers should be done")
+            .into_inner()
+            .unwrap()
+    }
+
+    fn hybrid_concurrent_non_power_of_two_stress() {
+        // Capacities 7, 11, 13 all force the length-gate path under real
+        // contention. This exercises the CAS-on-logical-len reservation
+        // protocol and the spin-on-difference<0 branch in try_push_core.
+        for &capacity in &[7usize, 11, 13] {
+            let mut values = hybrid_collect_all_values(capacity, 4, 4, 1_500);
+            values.sort_unstable();
+            let expected: Vec<usize> = (0..(4 * 1_500)).collect();
+            assert_eq!(values, expected, "failed for capacity {capacity}");
+        }
     }
 
     fn safe_collect_all_values(
@@ -908,6 +1032,16 @@ mod tests {
     #[test]
     fn safe_non_power_of_two_capacity_wraps_correctly() {
         safe_wraps_correctly_with_non_power_of_two_capacity();
+    }
+
+    #[test]
+    fn hybrid_non_power_of_two_capacity_wraps_correctly() {
+        hybrid_wraps_correctly_with_non_power_of_two_capacity();
+    }
+
+    #[test]
+    fn hybrid_non_power_of_two_capacity_under_contention() {
+        hybrid_concurrent_non_power_of_two_stress();
     }
 
     #[test]
